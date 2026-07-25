@@ -69,33 +69,48 @@ That's it.
 ## Running
 
 ```bash
+# Rust reference (Ed25519 Gate 1 stand-in)
 cargo test
+
+# TypeScript port + JRSS ceremony crypto
+npm install
+npm test
 ```
 
 ## Architecture
 
 ```
-src/
-  lib.rs          — crate root
-  field.rs        — domain-separated hash-to-field over secp256k1 base field (Fq, p ~ 2^256)
-  shamir.rs       — Shamir secret sharing: split, reconstruct via Lagrange interpolation
-  protocol.rs     — the dual-gate protocol:
-                      jrss_setup()  — dealer-free coefficient generation
-                      approve()     — member evaluates share + signs envelope (gate 1 + gate 2)
-                      authorize()   — verify signatures, reconstruct, consume coeff id
+src/                  — Rust reference
+  lib.rs
+  field.rs            — domain-separated hash-to-field (secp256k1 Fr, p ~ 2^256)
+  shamir.rs           — Shamir split / Lagrange reconstruct
+  protocol.rs         — JRSS setup, approve, authorize
+  pedersen.rs
 
 tests/
-  dual_gate.rs    — end-to-end protocol tests
+  dual_gate.rs        — end-to-end protocol tests
+
+ts/                   — TypeScript port (@eternax/dual-gate-mpc)
+  field.ts / shamir.ts / protocol.ts
+  ceremony-crypto.ts  — ML-KEM-768 + AES-GCM share packaging
+
+contracts/
+  CustodyGate.sol     — EVM Gate 2 enforcer (hash-commit openings + Lagrange)
+
+scripts/
+  test-ts-lib.ts      — TypeScript smoke tests
 ```
+
+Consumers (e.g. Pluto testnet tooling) depend on the npm package and compile
+`contracts/CustodyGate.sol` via Hardhat.
 
 ## Dependencies
 
-- `ark-ff`, `ark-secp256k1` — prime field arithmetic (secp256k1 base field, p ~ 2^256)
-- `ed25519-dalek` — Ed25519 signatures for gate 1 (stand-in for any EUF-CMA scheme)
-- `sha2` — SHA-256 for domain-separated hashing
-- `rand` — randomness
+**Rust:** `ark-ff`, `ark-secp256k1`, `ed25519-dalek`, `sha2`, `rand`
 
-Gate 1 uses Ed25519 as a concrete stand-in. In production, substitute SLH-DSA (post-quantum), ML-DSA, ECDSA, or any EUF-CMA-secure scheme. Gate 2 does not change.
+**TypeScript:** `@noble/hashes`, `@noble/post-quantum` (ML-KEM-768 for ceremony packaging)
+
+Gate 1 uses Ed25519 as a concrete stand-in in the Rust demo. In production, substitute SLH-DSA (post-quantum), ML-DSA, ECDSA, or any EUF-CMA-secure scheme. Gate 2 does not change. The Solidity `CustodyGate` assumes Gate 1 is already satisfied by the surrounding tx authentication layer.
 
 ## What this is not
 
