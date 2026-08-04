@@ -10,10 +10,20 @@ import {
   computeContribution,
   verifyAndReconstruct,
   generateJrssContribution,
+  assembleDealtRows,
+  crossCheckPackageFor,
+  verifyCrossCheck,
   finalizeJrss,
   computeCommitmentsAndRoot,
   type CoefficientShare,
+  type DealtRows,
 } from '../ts/protocol.js'
+import {
+  buildCeremonyRequest,
+  ceremonyMemberAddress,
+  verifySignedCeremonyRequest,
+} from '../ts/ceremony-crypto.js'
+import { slh_dsa_shake_128s } from '@noble/post-quantum/slh-dsa.js'
 
 function assert(condition: boolean, msg: string) {
   if (!condition) throw new Error(`ASSERT FAILED: ${msg}`)
@@ -87,22 +97,30 @@ for (let member = 1; member <= n; member++) {
   contributions.push(generateJrssContribution(t, n, batchSize, member))
 }
 
-// Step 2: simulate share exchange and finalization for each member
-const allMemberShares: CoefficientShare[][] = []
+// Step 2: each member collects the rows dealt to it
+const allRows: DealtRows[] = []
 for (let member = 1; member <= n; member++) {
-  // Collect incoming shares from other members
-  const incoming: { k1: bigint; k2: bigint }[][] = []
-  for (let otherMember = 1; otherMember <= n; otherMember++) {
-    if (otherMember === member) continue
-    // Find the package that otherMember prepared for us
-    const otherContrib = contributions[otherMember - 1]
-    const pkg = otherContrib.recipientShares.find(p => p.recipientIndex === member)
-    if (!pkg) throw new Error(`member ${otherMember} has no package for member ${member}`)
-    incoming.push(pkg.slots.map(s => ({ k1: s.k1Share, k2: s.k2Share })))
+  const incoming = []
+  for (let dealer = 1; dealer <= n; dealer++) {
+    if (dealer === member) continue
+    const pkg = contributions[dealer - 1].recipientRows.find(p => p.recipientIndex === member)
+    if (!pkg) throw new Error(`member ${dealer} has no package for member ${member}`)
+    incoming.push({ dealerIndex: dealer, slots: pkg.slots })
   }
-  const memberShares = finalizeJrss(member, batchSize, contributions[member - 1].ownShares, incoming)
-  allMemberShares.push(memberShares)
+  allRows.push(assembleDealtRows(t, n, batchSize, member, contributions[member - 1].ownRows, incoming))
 }
+
+// Step 2b: every ordered pair cross-checks before anyone sums
+for (let self = 1; self <= n; self++) {
+  for (let peer = 1; peer <= n; peer++) {
+    if (self === peer) continue
+    verifyCrossCheck(allRows[self - 1], self, peer, crossCheckPackageFor(allRows[peer - 1], self))
+  }
+}
+
+const allMemberShares: CoefficientShare[][] = allRows.map(
+  (rows, idx) => finalizeJrss(idx + 1, batchSize, rows),
+)
 
 // Step 3: compute commitments and setupRoot
 const allCommitmentArrays: Uint8Array[][] = []
@@ -152,6 +170,67 @@ const contribA2 = computeContribution(allMemberShares[0][0], messageHash2)
 const contribB2 = computeContribution(allMemberShares[1][0], messageHash2)
 const receipt2 = verifyAndReconstruct([contribA2, contribB2], hashCommitments, t)
 assert(receipt2.sigma !== receipt.sigma, 'different message -> different sigma')
+console.log('  PASS')
+
+// ── Test 8: inconsistent dealing is detected before anyone sums ────────────
+
+console.log('Test 8: inconsistent dealing detection')
+
+const badContributions = []
+for (let member = 1; member <= n; member++) {
+  badContributions.push(generateJrssContribution(t, n, batchSize, member))
+}
+// Member 1 deals member 3 a row that is off its bivariate polynomial.
+const tamperedPkg = badContributions[0].recipientRows.find(p => p.recipientIndex === 3)!
+tamperedPkg.slots[0].k1Row[0] = add(tamperedPkg.slots[0].k1Row[0], 1n)
+
+const badRows: DealtRows[] = []
+for (let member = 1; member <= n; member++) {
+  const incoming = []
+  for (let dealer = 1; dealer <= n; dealer++) {
+    if (dealer === member) continue
+    const pkg = badContributions[dealer - 1].recipientRows.find(p => p.recipientIndex === member)!
+    incoming.push({ dealerIndex: dealer, slots: pkg.slots })
+  }
+  badRows.push(assembleDealtRows(t, n, batchSize, member, badContributions[member - 1].ownRows, incoming))
+}
+
+let detected = ''
+try {
+  verifyCrossCheck(badRows[2], 3, 2, crossCheckPackageFor(badRows[1], 3))
+} catch (e) {
+  detected = (e as Error).message
+}
+assert(detected.includes('inconsistent dealing from member 1'), `mismatch names the bad dealer, got: ${detected}`)
+
+// A row longer than t would pass every pairwise check while raising the degree
+// of the sharing polynomial, so the length bound is enforced on receipt.
+const longRows = badContributions[1].ownRows.map(r => ({ k1Row: [...r.k1Row, 7n], k2Row: r.k2Row }))
+let degreeRejected = ''
+try {
+  assembleDealtRows(t, n, batchSize, 2, longRows, [])
+} catch (e) {
+  degreeRejected = (e as Error).message
+}
+assert(degreeRejected.includes('degree'), `over-long row rejected, got: ${degreeRejected}`)
+console.log('  PASS')
+
+// ── Test 9: ceremony request authentication ────────────────────────────────
+
+console.log('Test 9: ceremony request authentication')
+const { publicKey: authPk, secretKey: authSk } = slh_dsa_shake_128s.keygen()
+const request = buildCeremonyRequest('ceremony-1', 'join', { hello: 'world' }, authPk, authSk)
+assert(request.address === ceremonyMemberAddress(authPk), 'address derived from public key')
+
+const verified = verifySignedCeremonyRequest('ceremony-1', 'join', request)
+assert(verified.address === request.address, 'verified address matches')
+assert((verified.payload as { hello: string }).hello === 'world', 'payload round-trips')
+
+const rejects = (fn: () => unknown) => { try { fn(); return false } catch { return true } }
+assert(rejects(() => verifySignedCeremonyRequest('ceremony-2', 'join', request)), 'not replayable to another ceremony')
+assert(rejects(() => verifySignedCeremonyRequest('ceremony-1', 'contribute', request)), 'not replayable to another action')
+assert(rejects(() => verifySignedCeremonyRequest('ceremony-1', 'join', { ...request, payload: '{"hello":"evil"}' })), 'tampered payload rejected')
+assert(rejects(() => verifySignedCeremonyRequest('ceremony-1', 'join', { ...request, address: '0xdead' })), 'address must match the key')
 console.log('  PASS')
 
 console.log('\nAll tests passed.')
