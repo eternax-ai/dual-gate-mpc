@@ -22,6 +22,8 @@ Two gates must both pass over the same canonical message for a custody operation
 ```
 Setup:
   JRSS distributes Shamir shares of (k1, k2) — no party knows the full coefficients.
+  Dealing is verifiable: unless every member can confirm it was dealt a share of
+    the same degree-(t-1) polynomial as everyone else, the setup aborts.
 
 Per operation:
   x = H("custody-affine-x" || M || coeff_id)
@@ -30,6 +32,8 @@ Per operation:
 
 Verification:
   Check t valid signatures from distinct registered members.
+  Bind coeff_id to M on the first valid contribution; reject any later
+    contribution on that slot carrying a different message.
   Lagrange-interpolate the shares to reconstruct sigma = k1*x + k2.
   Consume the coefficient ID so it cannot be reused.
 ```
@@ -43,8 +47,9 @@ That's it.
 | Threshold secrecy | < t shares reveal zero information about (k1, k2) | Shamir (information-theoretic) |
 | Unforgeability | Forgery probability 1/p ~ 2^{-256} | Schwartz-Zippel (information-theoretic) |
 | Message binding | Cannot retarget a contribution to a different operation | Envelope signature (EUF-CMA) |
-| Coefficient reuse prevention | Same coefficients cannot be evaluated twice | Finality + coefficient-id consumption |
-| Verifier independence | Enforcement layer cannot produce gate 2, only verify it | Verifier sees evaluation shares, never coefficient shares |
+| Coefficient reuse prevention | Same coefficients cannot be evaluated twice, and a revealed slot cannot be retargeted to another message | Finality + coefficient-id consumption + message binding on first contribution |
+| Verifier independence | Enforcement layer cannot produce gate 2, only verify it | Verifier holds no coefficient shares of its own; under the hash-committed profile a slot's shares become public only when that slot is opened |
+| Setup consistency | Every member ends up on one degree-(t-1) polynomial, or the setup aborts | Rust reference: Pedersen commitments (discrete log). TypeScript ceremony: symmetric bivariate dealing with pairwise checks (information-theoretic, PQ-clean) |
 
 ## What this demo tests
 
@@ -92,7 +97,7 @@ tests/
 
 ts/                   — TypeScript port (@eternax/dual-gate-mpc)
   field.ts / shamir.ts / protocol.ts
-  ceremony-crypto.ts  — ML-KEM-768 + AES-GCM share packaging
+  ceremony-crypto.ts  — ML-KEM-768 + AES-GCM share packaging, SLH-DSA request auth
 
 contracts/
   CustodyGate.sol     — EVM Gate 2 enforcer (hash-commit openings + Lagrange)
@@ -108,7 +113,7 @@ Consumers (e.g. Pluto testnet tooling) depend on the npm package and compile
 
 **Rust:** `ark-ff`, `ark-secp256k1`, `ed25519-dalek`, `sha2`, `rand`
 
-**TypeScript:** `@noble/hashes`, `@noble/post-quantum` (ML-KEM-768 for ceremony packaging)
+**TypeScript:** `@noble/hashes`, `@noble/post-quantum` (ML-KEM-768 for ceremony packaging, SLH-DSA for ceremony authentication)
 
 Gate 1 uses Ed25519 as a concrete stand-in in the Rust demo. In production, substitute SLH-DSA (post-quantum), ML-DSA, ECDSA, or any EUF-CMA-secure scheme. Gate 2 does not change. The Solidity `CustodyGate` assumes Gate 1 is already satisfied by the surrounding tx authentication layer.
 

@@ -33,6 +33,10 @@ contract CustodyGate {
         bytes32 messageHash;
     }
 
+    /// The contract balance is shared across policies, so an unrestricted
+    /// registrar could authorize a payout against another policy's funds.
+    address public immutable owner;
+
     uint64 public nextPolicyId;
 
     // policyId => Policy
@@ -91,6 +95,7 @@ contract CustodyGate {
     error CoeffIdOutOfRange();
     error AlreadyContributed();
     error CommitmentMismatch();
+    error SetupRootMismatch();
     error AffineCheckFailed();
     error MessageMismatch();
     error BelowThreshold();
@@ -98,6 +103,12 @@ contract CustodyGate {
     error AlreadyExecuted();
     error BadWithdrawMessage();
     error TransferFailed();
+
+    // ── Construction ───────────────────────────────────────────────────────
+
+    constructor() {
+        owner = msg.sender;
+    }
 
     // ── Funding ────────────────────────────────────────────────────────────
 
@@ -138,7 +149,10 @@ contract CustodyGate {
      *                    members[0] is member index 1, etc.
      * @param threshold   Minimum quorum size (t in t-of-n).
      * @param setupRoot   SHA256 binding root over all per-member per-slot
-     *                    hash commitments (from the JRSS ceremony).
+     *                    hash commitments (from the JRSS ceremony). Recomputed
+     *                    from `commitments` and rejected on mismatch, so the
+     *                    root registered on chain always binds the stored
+     *                    commitments.
      * @param commitments Flat array of per-slot per-member commitments:
      *                    commitments[slot * n + memberIdx] for memberIdx 0-based.
      * @param numSlots    Number of coefficient slots (batch size).
@@ -150,9 +164,13 @@ contract CustodyGate {
         bytes32[] calldata commitments,
         uint64 numSlots
     ) external returns (uint64 policyId) {
+        if (msg.sender != owner) revert NotAdmin();
         require(members.length > 0, "empty members");
         require(threshold > 0 && threshold <= members.length, "bad threshold");
         require(commitments.length == uint256(numSlots) * members.length, "commitment length");
+        if (_setupRootOf(commitments, members.length, numSlots) != setupRoot) {
+            revert SetupRootMismatch();
+        }
 
         policyId = nextPolicyId++;
         Policy storage pol = policies[policyId];
@@ -319,6 +337,28 @@ contract CustodyGate {
             _uint256BE(k1Share),
             _uint256BE(k2Share)
         ));
+    }
+
+    /**
+     * @dev SHA256("custody-setuproot" || for each slot:
+     *      coeffId(BE8) || c_{1,slot} || ... || c_{n,slot})
+     *
+     *      Matches computeSetupRoot in ts/protocol.ts and compute_setuproot in
+     *      src/protocol.rs. `commitments` is slot-major: [slot * n + memberIdx].
+     */
+    function _setupRootOf(
+        bytes32[] calldata commitments,
+        uint256 memberCount,
+        uint64 numSlots
+    ) internal pure returns (bytes32) {
+        bytes memory buf = bytes("custody-setuproot");
+        for (uint64 slot = 0; slot < numSlots; slot++) {
+            buf = abi.encodePacked(buf, _uint64BE(slot));
+            for (uint256 m = 0; m < memberCount; m++) {
+                buf = abi.encodePacked(buf, commitments[uint256(slot) * memberCount + m]);
+            }
+        }
+        return sha256(buf);
     }
 
     /**

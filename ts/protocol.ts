@@ -5,8 +5,8 @@
  */
 
 import { sha256 } from '@noble/hashes/sha2.js'
-import { P, mod, add, mul, hashToField, fieldToBytes, randomFieldElement } from './field.js'
-import { randomPolynomial, sharesFromCoefficients, lagrangeInterpolateAtZero, type Share } from './shamir.js'
+import { mod, add, mul, hashToField, fieldToBytes, randomFieldElement } from './field.js'
+import { lagrangeInterpolateAtZero, type Share } from './shamir.js'
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -195,27 +195,101 @@ export function verifyAndReconstruct(
   }
 }
 
-// ── JRSS: single-party local contribution for distributed ceremony ─────────
+// ── JRSS: dealerless setup with verifiable (bivariate) dealing ─────────────
+//
+// Every member deals its own random contribution, so there is no dealer for
+// the joint secret. Dealing uses a symmetric bivariate polynomial per slot:
+// dealer d samples F(x, y) of degree t-1 in each variable and hands member i
+// the row f_i(y) = F(i, y). Symmetry gives f_i(j) = f_j(i), so members can
+// check each other's rows pairwise without any commitment scheme — the check
+// is information-theoretic and therefore PQ-clean by construction.
+//
+// Member i's Shamir share is f_i(0), because g(x) = F(x, 0) is a degree-(t-1)
+// polynomial with g(0) = F(0, 0) = the dealer's contribution. Summing over
+// dealers yields the JRSS share, so the downstream share format, the hash
+// commitments and setuproot are all unchanged.
+//
+// Any mismatch aborts the ceremony. Detect-and-abort needs no honest-majority
+// threshold and no disqualification protocol: either every cross-check passes,
+// in which case the shares provably lie on one degree-(t-1) polynomial, or the
+// setup is thrown away.
 
-export interface JrssContribution {
-  /** For each recipient member (0-indexed in array, 1-indexed member): shares per slot. */
-  recipientShares: JrssRecipientPackage[]
-  /** Own local shares (used for self-summation). */
-  ownShares: { k1: bigint; k2: bigint }[]  // per slot
+/** The two rows F_k1(i, y), F_k2(i, y) a dealer hands one member for one slot. */
+export interface SlotRows {
+  /** t coefficients, ascending powers of y. */
+  k1Row: bigint[]
+  k2Row: bigint[]
 }
 
-export interface JrssRecipientPackage {
+export interface JrssRowPackage {
   recipientIndex: number  // 1-indexed member index
-  /** Per-slot shares: [{k1Share, k2Share}, ...] */
-  slots: { k1Share: bigint; k2Share: bigint }[]
+  /** One entry per coefficient slot. */
+  slots: SlotRows[]
+}
+
+export interface JrssContribution {
+  /** Rows for every other member. */
+  recipientRows: JrssRowPackage[]
+  /** The dealer's own row, per slot. */
+  ownRows: SlotRows[]
 }
 
 /**
- * Generate one member's JRSS contribution for the ceremony.
+ * Rows held by one member, indexed [dealerIndex - 1][slot].
+ * Includes the member's own dealing at its own index.
+ */
+export type DealtRows = SlotRows[][]
+
+export interface CrossCheckPackage {
+  recipientIndex: number  // 1-indexed peer this package is addressed to
+  /** perDealer[dealerIndex - 1][slot] — this member's rows evaluated at the peer's index. */
+  perDealer: { k1: bigint; k2: bigint }[][]
+}
+
+/** Random symmetric t x t coefficient matrix; entry [0][0] is the shared secret. */
+function randomSymmetricMatrix(t: number): bigint[][] {
+  const matrix: bigint[][] = Array.from({ length: t }, () => new Array<bigint>(t).fill(0n))
+  for (let a = 0; a < t; a++) {
+    for (let b = a; b < t; b++) {
+      const value = randomFieldElement()
+      matrix[a]![b] = value
+      matrix[b]![a] = value
+    }
+  }
+  return matrix
+}
+
+/** Row F(i, y) as t coefficients: row[b] = sum_a matrix[a][b] * i^a. */
+function bivariateRow(matrix: bigint[][], i: number): bigint[] {
+  const t = matrix.length
+  const row = new Array<bigint>(t).fill(0n)
+  const x = BigInt(i)
+  let power = 1n
+  for (let a = 0; a < t; a++) {
+    for (let b = 0; b < t; b++) {
+      row[b] = add(row[b]!, mul(matrix[a]![b]!, power))
+    }
+    power = mul(power, x)
+  }
+  return row
+}
+
+function evalRow(row: bigint[], at: number): bigint {
+  const x = BigInt(at)
+  let result = 0n
+  let power = 1n
+  for (const coeff of row) {
+    result = add(result, mul(coeff, power))
+    power = mul(power, x)
+  }
+  return result
+}
+
+/**
+ * Generate one member's dealing for the ceremony.
  *
- * For each coefficient slot, the member samples random (a_j, b_j), creates
- * degree-(t-1) polynomials, and evaluates at points 1..n. The shares for
- * each recipient are packaged for encrypted transmission.
+ * For each slot the member samples two symmetric bivariate polynomials (one
+ * for k1, one for k2) and derives one row per member.
  */
 export function generateJrssContribution(
   t: number,
@@ -223,57 +297,141 @@ export function generateJrssContribution(
   batchSize: number,
   selfIndex: number,  // 1-indexed
 ): JrssContribution {
-  const recipientShares: JrssRecipientPackage[] = []
+  const recipientRows: JrssRowPackage[] = []
   for (let i = 1; i <= n; i++) {
     if (i === selfIndex) continue
-    recipientShares.push({ recipientIndex: i, slots: [] })
+    recipientRows.push({ recipientIndex: i, slots: [] })
   }
-  const ownShares: { k1: bigint; k2: bigint }[] = []
+  const ownRows: SlotRows[] = []
 
   for (let slot = 0; slot < batchSize; slot++) {
-    const a_j = randomFieldElement()
-    const b_j = randomFieldElement()
-    const aPoly = randomPolynomial(a_j, t)
-    const bPoly = randomPolynomial(b_j, t)
-    const aShares = sharesFromCoefficients(aPoly, n)
-    const bShares = sharesFromCoefficients(bPoly, n)
+    const k1Matrix = randomSymmetricMatrix(t)
+    const k2Matrix = randomSymmetricMatrix(t)
 
-    // Own share (for self-summation)
-    ownShares.push({
-      k1: aShares[selfIndex - 1].value,
-      k2: bShares[selfIndex - 1].value,
+    ownRows.push({
+      k1Row: bivariateRow(k1Matrix, selfIndex),
+      k2Row: bivariateRow(k2Matrix, selfIndex),
     })
 
-    // Package shares for each recipient
-    for (const pkg of recipientShares) {
-      const idx = pkg.recipientIndex - 1
+    for (const pkg of recipientRows) {
       pkg.slots.push({
-        k1Share: aShares[idx].value,
-        k2Share: bShares[idx].value,
+        k1Row: bivariateRow(k1Matrix, pkg.recipientIndex),
+        k2Row: bivariateRow(k2Matrix, pkg.recipientIndex),
       })
     }
   }
 
-  return { recipientShares, ownShares }
+  return { recipientRows, ownRows }
 }
 
 /**
- * Finalize JRSS: sum all incoming shares (from other members) with own
- * contribution to produce the final CoefficientShare[] for this member.
+ * Collect this member's rows from every dealer into dealer-index order.
+ *
+ * Rejects rows that do not carry exactly t coefficients: a longer row would
+ * raise the degree of the sharing polynomial while still passing every
+ * pairwise check, so the length bound is what pins the degree.
+ */
+export function assembleDealtRows(
+  t: number,
+  n: number,
+  batchSize: number,
+  selfIndex: number,
+  ownRows: SlotRows[],
+  incoming: { dealerIndex: number; slots: SlotRows[] }[],
+): DealtRows {
+  const dealt: (SlotRows[] | undefined)[] = new Array(n).fill(undefined)
+  const place = (dealerIndex: number, slots: SlotRows[]) => {
+    if (dealerIndex < 1 || dealerIndex > n) {
+      throw new Error(`dealer index ${dealerIndex} out of range`)
+    }
+    if (dealt[dealerIndex - 1]) {
+      throw new Error(`duplicate dealing from member ${dealerIndex}`)
+    }
+    if (slots.length !== batchSize) {
+      throw new Error(`member ${dealerIndex} dealt ${slots.length} slots, expected ${batchSize}`)
+    }
+    for (const [slot, rows] of slots.entries()) {
+      if (rows.k1Row.length !== t || rows.k2Row.length !== t) {
+        throw new Error(`member ${dealerIndex} slot ${slot}: row degree exceeds t-1`)
+      }
+    }
+    dealt[dealerIndex - 1] = slots
+  }
+
+  place(selfIndex, ownRows)
+  for (const pkg of incoming) place(pkg.dealerIndex, pkg.slots)
+
+  const missing = dealt.findIndex(rows => rows === undefined)
+  if (missing >= 0) throw new Error(`missing dealing from member ${missing + 1}`)
+  return dealt as DealtRows
+}
+
+/** Evaluate every held row at a peer's index, for that peer to check against its own rows. */
+export function crossCheckPackageFor(rows: DealtRows, recipientIndex: number): CrossCheckPackage {
+  return {
+    recipientIndex,
+    perDealer: rows.map(slots => slots.map(slotRows => ({
+      k1: evalRow(slotRows.k1Row, recipientIndex),
+      k2: evalRow(slotRows.k2Row, recipientIndex),
+    }))),
+  }
+}
+
+/**
+ * Check a peer's cross-check package against our own rows.
+ *
+ * By symmetry F(i, j) = F(j, i), so the peer's rows evaluated at our index
+ * must equal our rows evaluated at theirs. Throws on the first mismatch,
+ * naming the dealer whose dealing is inconsistent.
+ */
+export function verifyCrossCheck(
+  rows: DealtRows,
+  selfIndex: number,
+  peerIndex: number,
+  peerPackage: CrossCheckPackage,
+): void {
+  if (peerPackage.recipientIndex !== selfIndex) {
+    throw new Error(`cross-check from member ${peerIndex} is addressed to member ${peerPackage.recipientIndex}`)
+  }
+  if (peerPackage.perDealer.length !== rows.length) {
+    throw new Error(`cross-check from member ${peerIndex} covers ${peerPackage.perDealer.length} dealers, expected ${rows.length}`)
+  }
+  for (const [dealer, slots] of rows.entries()) {
+    const peerSlots = peerPackage.perDealer[dealer]!
+    if (peerSlots.length !== slots.length) {
+      throw new Error(`cross-check from member ${peerIndex} covers ${peerSlots.length} slots for dealer ${dealer + 1}, expected ${slots.length}`)
+    }
+    for (const [slot, slotRows] of slots.entries()) {
+      const mine = { k1: evalRow(slotRows.k1Row, peerIndex), k2: evalRow(slotRows.k2Row, peerIndex) }
+      const theirs = peerSlots[slot]!
+      if (mine.k1 !== theirs.k1 || mine.k2 !== theirs.k2) {
+        throw new Error(
+          `inconsistent dealing from member ${dealer + 1} at slot ${slot}: ` +
+          `members ${selfIndex} and ${peerIndex} hold different values`,
+        )
+      }
+    }
+  }
+}
+
+/**
+ * Sum the verified rows into this member's coefficient shares.
+ *
+ * Member i's share of dealer d's contribution is f_i(0), the constant term of
+ * the row; the JRSS share is the sum over dealers.
  */
 export function finalizeJrss(
   selfIndex: number,
   batchSize: number,
-  ownShares: { k1: bigint; k2: bigint }[],
-  incomingShares: { k1: bigint; k2: bigint }[][],  // per contributor, per slot
+  rows: DealtRows,
 ): CoefficientShare[] {
   const result: CoefficientShare[] = []
   for (let slot = 0; slot < batchSize; slot++) {
-    let k1Sum = ownShares[slot].k1
-    let k2Sum = ownShares[slot].k2
-    for (const incoming of incomingShares) {
-      k1Sum = add(k1Sum, incoming[slot].k1)
-      k2Sum = add(k2Sum, incoming[slot].k2)
+    let k1Sum = 0n
+    let k2Sum = 0n
+    for (const dealerSlots of rows) {
+      k1Sum = add(k1Sum, dealerSlots[slot]!.k1Row[0]!)
+      k2Sum = add(k2Sum, dealerSlots[slot]!.k2Row[0]!)
     }
     result.push({
       coeffId: slot,
